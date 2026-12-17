@@ -251,6 +251,12 @@ describe('assessItem', () => {
     item.libraryFiles![0]!.ino = big;
     expect(assessItem(item).synthetic).toBe(true);
   });
+
+  it('notices invented inodes on the dead records when the files that remain are ordinary', () => {
+    const item = migrated('smb-dead', [['01.mp3', 300]]);
+    item.media.audioFiles![0]!.ino = String(SYNTHETIC_INODE + 9);
+    expect(assessItem(item)).toMatchObject({ synthetic: false, syntheticDead: true });
+  });
 });
 
 describe('chooseMethod', () => {
@@ -403,6 +409,59 @@ describe('runRepairTask', () => {
     const row = listRunItems(db, { runId: ctx.runId! })[0]!;
     expect(row.status).toBe('skipped');
     expect(row.detail.join(' ')).toContain('did not come back');
+    expect(result.failures).toEqual([
+      { title: 'stuck', reason: expect.stringContaining('did not come back') },
+    ]);
+  });
+
+  it('names a book it leaves alone, and why', async () => {
+    const item = migrated('excluded', [['01.mp3', 300]]);
+    item.media.metadata!.title = '1% Lifesteal';
+    item.media.audioFiles![1]!.exclude = true;
+
+    const result = await runRepairTask(context());
+
+    expect(result.leftAlone).toEqual([
+      { title: '1% Lifesteal', reason: expect.stringContaining('No playable track') },
+    ]);
+    expect(result.repairable).toBe(0);
+  });
+
+  it('does not claim it will drop dead records when none remain', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'butler-repair-stale-'));
+    try {
+      const file = join(root, 'book.m4b');
+      writeFileSync(file, 'audio');
+      const item = migrated('legacy', [['book.m4b', 300]]);
+      item.isFile = true;
+      item.media.metadata!.title = 'Legacy of the Fallen';
+      item.media.audioFiles = item.media.audioFiles!.filter((audio) => audio.ino === '100');
+      item.media.duration = 600;
+      for (const entry of [...item.media.audioFiles!, ...item.libraryFiles!]) entry.metadata.path = file;
+
+      const ctx = {
+        ...context(),
+        connection: { url: 'http://x', libraryRoot: root, pathPrefix: null } as TaskContext['connection'],
+        settings: { ...DEFAULT_SETTINGS, allowTrackRepair: true, allowFileChanges: true },
+      };
+      const result = await runRepairTask(ctx);
+      const row = listRunItems(db, { runId: ctx.runId! }).find((entry) => entry.itemId === 'legacy')!;
+
+      expect(row.detail.join('\n')).not.toContain('dropping the dead records');
+      expect(row.detail.join('\n')).toContain('touching its file');
+      expect(result.repairable).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('counts invented inodes on dead records, which a live-only check would miss', async () => {
+    const item = migrated('smb-dead', [['01.mp3', 300]]);
+    item.media.audioFiles![0]!.ino = String(SYNTHETIC_INODE + 9);
+
+    const result = await runRepairTask(context());
+
+    expect(result.syntheticInodes).toBe(1);
   });
 });
 

@@ -197,6 +197,8 @@ export function summarizeResult(command: RunCommand, result: TaskResult): Record
         methods: r.methods,
         doubledProgress: r.doubledProgress,
         syntheticInodes: r.syntheticInodes,
+        leftAlone: r.leftAlone,
+        failures: r.failures,
         stopped: r.stopped,
         notReached: r.notReached,
       };

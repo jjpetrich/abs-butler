@@ -2,12 +2,14 @@
 
 # Auditing
 
-Issue codes: `missing-on-disk`, `invalid`, `no-audio`, `missing-title`, `missing-author`,
+Issue codes: `missing-on-disk`, `dead-tracks`, `invalid`, `no-audio`, `missing-title`, `missing-author`,
 `missing-cover`, `unmatched`, `missing-description`, `missing-year`, `missing-narrator`, `unrated`,
 `box-set-sequence`, `duplicate`.
 
 Duplicates are found by normalizing title and author, so `The Hobbit` by `J.R.R. Tolkien` and
 `Hobbit, The (Unabridged)` by `Tolkien, J.R.R.` land in the same group.
+
+**A book can be on disk and still be unplayable.** `dead-tracks` is an audio record whose inode is not among the files from the last scan. That is what a move onto new storage leaves behind: the file is there, so `missing-on-disk` stays quiet, and a player that asks for the old inode gets nothing. Audit reads each item in full to see it. The minified library listing does not carry the track list, so it cannot.
 
 **Ebooks are not broken audiobooks.** A book library can hold EPUBs and PDFs, and one of those has
 no audio by its nature. `no-audio` is raised only when an item has neither audio files nor an ebook

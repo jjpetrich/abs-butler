@@ -112,8 +112,9 @@ const EXPAND_CONCURRENCY = 8;
  * `seriesName` folds the sequence into the name as "Barsoom #1".
  *
  * So anything that reads the structured fields has to ask for each item in
- * full, one request apiece. Anything that only needs the flat fields — audit,
- * rate, metadata — stays on the single cheap listing.
+ * full, one request apiece. Rate and metadata stay on the single cheap
+ * listing. Audit expands too: a dead track is invisible on the minified item,
+ * and that is the difference between "present" and "unplayable".
  */
 export async function collectItems(
   ctx: TaskContext,

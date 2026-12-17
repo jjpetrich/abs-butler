@@ -8,7 +8,7 @@ import { closeDb, openDb, type Db } from '../db/index.js';
 import { countRunItems, listRunItems } from '../db/runItems.js';
 import { createRun } from '../db/runs.js';
 import { DEFAULT_SETTINGS } from '../db/settings.js';
-import { auditItems, findDuplicates, isMisnumberedBoxSet, runAuditTask } from './audit.js';
+import { auditItems, findDuplicates, hasDeadTracks, isMisnumberedBoxSet, runAuditTask } from './audit.js';
 
 /**
  * An audit that only counts is not actionable: "37 books have no narrator"
@@ -119,6 +119,11 @@ function client(): TaskContext['client'] {
     },
     async *iterateLibraryItems() {
       for (const item of items) yield item;
+    },
+    async getItem(id: string) {
+      const item = items.find((candidate) => candidate.id === id);
+      if (!item) throw new Error('404');
+      return item;
     },
   } as unknown as TaskContext['client'];
 }
@@ -318,5 +323,63 @@ describe('isMisnumberedBoxSet', () => {
   it('is part of a whole-library audit', () => {
     const [finding] = auditItems([boxSet('The 13th Paladin Box Set', '1')], ['box-set-sequence']);
     expect(finding?.issues).toEqual(['box-set-sequence']);
+  });
+});
+
+describe('hasDeadTracks', () => {
+  const track = (ino: string) => ({
+    ino,
+    duration: 10,
+    metadata: { filename: 'book.m4b', path: '/books/book.m4b', relPath: 'book.m4b', size: 10 },
+  });
+
+  it('flags a track the last scan no longer sees', () => {
+    const item = {
+      id: 'ghost',
+      relPath: 'Author/Book',
+      media: {
+        id: 'm',
+        coverPath: '/c.jpg',
+        tags: ['abs-butler:rated'],
+        numTracks: 1,
+        audioFiles: [track('900'), track('100')],
+        metadata: {
+          title: 'Book',
+          authorName: 'A',
+          isbn: '9780000000001',
+          description: 'd',
+          publishedYear: '2001',
+          narratorName: 'N',
+        },
+      },
+      libraryFiles: [{ ino: '100', metadata: track('100').metadata }],
+    } as unknown as AbsLibraryItem;
+
+    expect(hasDeadTracks(item)).toBe(true);
+    expect(auditItems([item])[0]!.issues).toContain('dead-tracks');
+  });
+
+  it('does not guess from a minified listing that has no track list', () => {
+    const minified = {
+      id: 'plain',
+      relPath: 'A/B',
+      media: {
+        id: 'm',
+        coverPath: '/c.jpg',
+        tags: ['abs-butler:rated'],
+        numTracks: 2,
+        metadata: {
+          title: 'B',
+          authorName: 'A',
+          isbn: '9780000000001',
+          description: 'd',
+          publishedYear: '2001',
+          narratorName: 'N',
+        },
+      },
+    } as unknown as AbsLibraryItem;
+
+    expect(hasDeadTracks(minified)).toBe(false);
+    expect(auditItems([minified])[0]!.issues).not.toContain('dead-tracks');
   });
 });

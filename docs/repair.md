@@ -40,8 +40,14 @@ records left, every live track back, and the length the tracks add up to — and
 is reported as such.
 
 Only books where every dead record has a live copy on disk with the same name and size or length are
-repaired; anything else is reported and left alone. Two real copies of a book (an m4b beside an mp3
-set) are both on disk and are never touched.
+repaired; anything else is reported and left alone. The summary names each book it leaves alone and
+quotes the reason, and a repair that does not finish keeps that reason on the run itself — the log
+lines are pruned, and a count of failures is not something you can act on later. Two real copies of
+a book (an m4b beside an mp3 set) are both on disk and are never touched.
+
+When the old track records carry inodes an SMB mount invented, the run says so even if the files
+that remain have ordinary inodes. Leave the mount alone until the repair has been applied. A
+remount that invents inodes again duplicates the tracks on the next scan.
 
 Listening positions saved while a book was doubled are **counted, not changed** — dead and live
 copies are interleaved track by track, so no simple rescaling puts a listener back where they were.

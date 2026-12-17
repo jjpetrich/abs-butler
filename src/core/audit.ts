@@ -2,6 +2,7 @@ import type { AbsLibraryItem } from '../abs/types.js';
 import { hasAudio, hasEbook, isEbookOnly } from '../abs/media.js';
 import { TAG_PREFIX } from '../content/ageRating.js';
 import { collectItems, itemAuthor, itemTitle, resolveLibraries, type TaskContext } from '../context.js';
+import { assessItem } from './repair.js';
 import { itemPath, reportItems } from './report.js';
 import { log } from '../logger.js';
 import { isBlank, isSequenceRange, normalizeAuthor, normalizeTitle } from '../util/text.js';
@@ -16,6 +17,7 @@ export type IssueCode =
   | 'unmatched'
   | 'no-audio'
   | 'missing-on-disk'
+  | 'dead-tracks'
   | 'invalid'
   | 'unrated'
   | 'box-set-sequence'
@@ -31,6 +33,10 @@ export interface IssueSpec {
 
 export const ISSUES: IssueSpec[] = [
   { code: 'missing-on-disk', severity: 'error', label: 'Files missing on disk', test: (i) => i.isMissing === true },
+  // Invisible on the minified listing: the files are present, and the item is
+  // not marked missing. The track list still names an inode the last scan did
+  // not see, which is what makes a player 404.
+  { code: 'dead-tracks', severity: 'error', label: 'Audio tracks point at files the scan no longer sees', test: hasDeadTracks },
   { code: 'invalid', severity: 'error', label: 'Marked invalid by ABS', test: (i) => i.isInvalid === true },
   // An item with no audio *and* no ebook is empty, which is a real fault: the
   // import produced a record with nothing in it. One with an ebook is a
@@ -87,6 +93,17 @@ export function isMisnumberedBoxSet(item: AbsLibraryItem): boolean {
   if (sequences.length === 0) return false;
   if (!BOX_SET_TITLE.test(`${metadata?.title ?? ''} ${metadata?.subtitle ?? ''}`)) return false;
   return !sequences.some((sequence) => isSequenceRange(sequence));
+}
+
+/**
+ * An audio record whose inode is not among the files from the last scan.
+ *
+ * Absent arrays mean the item was not expanded, and a minified listing cannot
+ * answer this. Guessing would flag every book in a cheap audit.
+ */
+export function hasDeadTracks(item: AbsLibraryItem): boolean {
+  if (!item.media?.audioFiles || !item.libraryFiles) return false;
+  return assessItem(item).dead.length > 0;
 }
 
 export const AUDIT_CODES = ISSUES.map((i) => i.code);
@@ -217,7 +234,11 @@ export async function runAuditTask(
   options: AuditTaskOptions = {},
 ): Promise<AuditTaskResult> {
   const libraries = await resolveLibraries(ctx, options.library);
-  const items = await collectItems(ctx, libraries, { limit: options.limit });
+  // Expanded on purpose. Dead tracks are the gap between the track list and
+  // the files from the last scan, and neither is on the minified listing. A
+  // library can look fully present — nothing missing on disk — and still be
+  // unplayable.
+  const items = await collectItems(ctx, libraries, { limit: options.limit, expand: true });
   const findings = auditItems(
     items,
     options.only,

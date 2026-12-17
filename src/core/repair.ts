@@ -102,6 +102,8 @@ export interface Assessment {
   problem: string | null;
   /** Whether a live file carries an inode an SMB mount made up. */
   synthetic: boolean;
+  /** Whether a dead record carries an inode an SMB mount made up. */
+  syntheticDead: boolean;
 }
 
 /** Durations are floats probed from files; two copies of one file agree to well within this. */
@@ -122,6 +124,7 @@ export function assessItem(item: AbsLibraryItem): Assessment {
       staleLength: false,
       problem: 'Its track list could not be read',
       synthetic: false,
+      syntheticDead: false,
     };
   }
 
@@ -129,9 +132,20 @@ export function assessItem(item: AbsLibraryItem): Assessment {
   const dead = records.filter((record) => !onDisk.has(String(record.ino)));
   const live = records.filter((record) => onDisk.has(String(record.ino)));
   const durationAfter = live.reduce((sum, record) => sum + (Number(record.duration) || 0), 0);
-  const synthetic = live.some((record) => Number(record.ino) > SYNTHETIC_INODE);
+  const invented = (record: { ino: string }) => Number(record.ino) > SYNTHETIC_INODE;
+  const synthetic = live.some(invented);
+  const syntheticDead = dead.some(invented);
   const staleLength = dead.length === 0 && durationBefore > durationAfter + durationTolerance(durationAfter);
-  const assessment = { dead, live, durationBefore, durationAfter, staleLength, problem: null, synthetic };
+  const assessment = {
+    dead,
+    live,
+    durationBefore,
+    durationAfter,
+    staleLength,
+    problem: null,
+    synthetic,
+    syntheticDead,
+  };
   if (!isDamaged(assessment)) return assessment;
 
   return { ...assessment, problem: ambiguity(dead, live) };
@@ -231,19 +245,24 @@ export function chooseMethod(assessment: Assessment, canTouch: boolean, isFile =
   return canTouch ? 'touch' : 'clear';
 }
 
-function methodLine(method: RepairMethod, apply: boolean): string {
+function methodLine(method: RepairMethod, apply: boolean, deadCount: number): string {
   const verb = apply ? 'Repaired' : 'Would repair';
+  // A book whose dead records are already gone is only here for its length.
+  // Saying the run will drop records it does not have makes the plan unreadable.
+  const drop = deadCount > 0 ? 'dropping the dead records and ' : '';
   switch (method) {
     case 'rescan-one':
-      return `${verb} by dropping the dead records and one live track, then rescanning the item — the rescan adds the track back and recomputes the length`;
+      return deadCount > 0
+        ? `${verb} by dropping the dead records and one live track, then rescanning the item — the rescan adds the track back and recomputes the length`
+        : `${verb} by dropping one live track, then rescanning the item — the rescan adds the track back and recomputes the length`;
     case 'touch':
-      return `${verb} by dropping the dead records and touching one of its files, so a rescan of the item recomputes the length`;
+      return `${verb} by ${drop}touching one of its files, so a rescan of the item recomputes the length`;
     case 'clear':
       return `${verb} by emptying the track list and rescanning the item, which rebuilds it from the files on disk`;
     case 'library-scan':
-      return `${verb} by dropping the dead records and touching its file, then scanning the library — AudiobookShelf will not rescan a bare file on its own`;
+      return `${verb} by ${drop}touching its file, then scanning the library — AudiobookShelf will not rescan a bare file on its own`;
     case 'records-only':
-      return `${apply ? 'Partly repaired' : 'Would partly repair'} by dropping the dead records and trimming its chapters, so nothing plays a file that is gone — its length stays doubled until AudiobookShelf rescans the file`;
+      return `${apply ? 'Partly repaired' : 'Would partly repair'} by ${drop}trimming its chapters, so nothing plays a file that is gone — its length stays doubled until AudiobookShelf rescans the file`;
   }
 }
 
@@ -275,8 +294,14 @@ export function describeDamage(assessment: Assessment, doubledProgress = 0): str
   }
   if (assessment.synthetic) {
     lines.push(
-      'Its files carry inodes an SMB mount made up, which can change on the next scan and ' +
-        'bring this back',
+      'Its files carry inodes an SMB mount made up. Do not remount the share before repairing — ' +
+        'a mount that invents inodes again will duplicate these tracks on the next scan',
+    );
+  } else if (assessment.syntheticDead) {
+    lines.push(
+      'Its old track records carry inodes an SMB mount made up. The files on disk now do not. ' +
+        'Do not remount the share before repairing — a mount that invents inodes again will ' +
+        'duplicate these tracks on the next scan',
     );
   }
   return lines;
@@ -286,7 +311,7 @@ export function describeDamage(assessment: Assessment, doubledProgress = 0): str
 function damageCodes(assessment: Assessment, doubledProgress: number): string[] {
   const codes = [assessment.dead.length > 0 ? 'dead-audio-record' : 'stale-length'];
   if (doubledProgress > 0) codes.push('doubled-progress');
-  if (assessment.synthetic) codes.push('synthetic-inode');
+  if (assessment.synthetic || assessment.syntheticDead) codes.push('synthetic-inode');
   return codes;
 }
 
@@ -498,7 +523,7 @@ async function finishRepair(
   try {
     let after = await ctx.client.getItem(item.id);
 
-    const lines = [methodLine(method, true)];
+    const lines = [methodLine(method, true, assessment.dead.length)];
     // A records-only repair has no rescan to trust for the length, so the
     // chapters are cut to what the tracks add up to instead — the same number
     // a rescan would arrive at.
@@ -629,6 +654,47 @@ export async function doubledProgress(
   }
 }
 
+/** The line that says why a repair stopped, rather than the plan that led up to it. */
+function failureReason(lines: string[]): string {
+  return (
+    lines.find(
+      (line) =>
+        line.startsWith('Repair failed') ||
+        line.startsWith('Not right afterwards') ||
+        line.startsWith('Not repaired') ||
+        line.startsWith('Its dead records are gone'),
+    ) ??
+    lines[lines.length - 1] ??
+    'Repair failed'
+  );
+}
+
+/**
+ * Names the books behind a count. A handful are listed in full; past that the
+ * reason is what repeats, so the first few titles stand for the rest.
+ */
+function announceNotes(label: string, notes: RepairNote[]): void {
+  const byReason = new Map<string, string[]>();
+  for (const note of notes) {
+    const titles = byReason.get(note.reason) ?? [];
+    titles.push(note.title);
+    byReason.set(note.reason, titles);
+  }
+  for (const [reason, titles] of byReason) {
+    const named =
+      titles.length <= 5
+        ? titles.join('; ')
+        : `${titles.slice(0, 5).join('; ')} and ${titles.length - 5} more`;
+    log.warn(`${label}: ${named} — ${reason}`);
+  }
+}
+
+/** A book the summary has to name, because a count alone cannot be acted on. */
+export interface RepairNote {
+  title: string;
+  reason: string;
+}
+
 export interface RepairTaskOptions {
   library?: string;
   limit?: number;
@@ -657,8 +723,19 @@ export interface RepairTaskResult {
   methods: Partial<Record<RepairMethod, number>>;
   /** Listening positions saved against a doubled length. Null if unreadable. */
   doubledProgress: number | null;
-  /** Damaged items whose files carry SMB-invented inodes. */
+  /** Damaged items with an SMB-invented inode on a live file or a dead record. */
   syntheticInodes: number;
+  /**
+   * Books the run refused to touch, named, with the reason. Kept on the run
+   * summary: the per-item report is pruned with the logs, and a skipped book
+   * buried in a long table is the same as one nobody was told about.
+   */
+  leftAlone: RepairNote[];
+  /**
+   * Books a repair did not finish, named, with the reason. The log that used
+   * to be the only copy of this is deleted with the rest of the old lines.
+   */
+  failures: RepairNote[];
   stopped: boolean;
   notReached: number;
   report: RunItemInput[];
@@ -695,6 +772,10 @@ export async function runRepairTask(
   let failed = 0;
   let notReached = 0;
   let syntheticInodes = 0;
+  let syntheticLive = 0;
+  let syntheticDeadItems = 0;
+  const leftAlone: RepairNote[] = [];
+  const failures: RepairNote[] = [];
   const targets: Array<
     RepairTarget & { identity: ReturnType<typeof itemIdentity>; lines: string[]; codes: string[] }
   > = [];
@@ -716,10 +797,13 @@ export async function runRepairTask(
     const doubled = progress?.get(item.id) ?? 0;
     const lines = describeDamage(assessment, doubled);
     const codes = damageCodes(assessment, doubled);
-    if (assessment.synthetic) syntheticInodes += 1;
+    if (assessment.synthetic || assessment.syntheticDead) syntheticInodes += 1;
+    if (assessment.synthetic) syntheticLive += 1;
+    if (assessment.syntheticDead) syntheticDeadItems += 1;
 
     if (assessment.problem) {
       ambiguous += 1;
+      leftAlone.push({ title: identity.title, reason: assessment.problem });
       report.push({
         ...identity,
         status: 'skipped',
@@ -738,6 +822,7 @@ export async function runRepairTask(
     const blocked = pending && assessment.dead.length === 0 ? pending : null;
     if (blocked) {
       needsFileChanges += 1;
+      leftAlone.push({ title: identity.title, reason: blocked });
       report.push({
         ...identity,
         status: 'skipped',
@@ -762,7 +847,7 @@ export async function runRepairTask(
         ...identity,
         status: 'action',
         codes: [...codes, method],
-        detail: [...lines, methodLine(method, false), ...extra],
+        detail: [...lines, methodLine(method, false, assessment.dead.length), ...extra],
         plan: planFor(assessment),
       });
       continue;
@@ -791,7 +876,10 @@ export async function runRepairTask(
     const partial = outcome.ok && outcome.method === 'records-only';
     if (partial) partlyRepaired += 1;
     else if (outcome.ok) repaired += 1;
-    else failed += 1;
+    else {
+      failed += 1;
+      failures.push({ title: identity.title, reason: failureReason(outcome.lines) });
+    }
     report.push({
       ...identity,
       status: outcome.ok ? 'action' : 'skipped',
@@ -821,7 +909,10 @@ export async function runRepairTask(
           `${partlyRepaired > 0 ? `, and partly repaired ${partlyRepaired}` : ''}` +
           `${failed > 0 ? `; ${failed} failed` : ''}.`,
       );
-      if (failed > 0) log.warn('Open the run to see what went wrong with each; revert puts their track lists back.');
+      if (failed > 0) {
+        log.warn('Open the run to see what went wrong with each; revert puts their track lists back.');
+        announceNotes('Failed', failures);
+      }
     } else if (repairable > 0) {
       log.info(ctx.settings.allowTrackRepair ? 'Apply to repair them.' : TRACK_REPAIR_DISABLED.split('\n')[0]!);
     }
@@ -844,10 +935,19 @@ export async function runRepairTask(
           'doubled length. They are left as they are — a repair does not move anybody\'s place.',
       );
     }
-    if (syntheticInodes > 0) {
+    if (leftAlone.length > 0) announceNotes('Left alone', leftAlone);
+    if (syntheticLive > 0) {
       log.warn(
-        `${plural(syntheticInodes, 'damaged item')} sit on a mount that invents inodes (SMB), which can ` +
-          'change on the next scan and do this again.',
+        `${plural(syntheticLive, 'damaged item')} ${syntheticLive === 1 ? 'sits' : 'sit'} on a mount that invents inodes (SMB). ` +
+          'Do not remount the share before repairing — a mount that invents inodes again will ' +
+          'duplicate these tracks on the next scan.',
+      );
+    }
+    if (syntheticDeadItems > 0) {
+      log.warn(
+        `${plural(syntheticDeadItems, 'damaged item')} still ${syntheticDeadItems === 1 ? 'lists' : 'list'} tracks whose inodes an SMB mount made up. ` +
+          'The files on disk now have different inodes. Do not remount the share before repairing — ' +
+          'a mount that invents inodes again will duplicate these tracks on the next scan.',
       );
     }
   }
@@ -867,6 +967,8 @@ export async function runRepairTask(
     methods,
     doubledProgress: doubledTotal,
     syntheticInodes,
+    leftAlone,
+    failures,
     stopped: Boolean(ctx.signal?.aborted),
     notReached,
     report,
