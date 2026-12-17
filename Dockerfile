@@ -30,7 +30,9 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 COPY docker/entrypoint.sh /usr/local/bin/abs-butler-entrypoint
-RUN chmod +x /usr/local/bin/abs-butler-entrypoint
+# A Windows checkout stores this script with carriage returns. The shebang
+# would then name an interpreter that does not exist, and tini would exit 127.
+RUN sed -i 's/\r$//' /usr/local/bin/abs-butler-entrypoint && chmod +x /usr/local/bin/abs-butler-entrypoint
 
 # The database lives here. Mount a volume or it is lost with the container.
 RUN mkdir -p /data && chown node:node /data

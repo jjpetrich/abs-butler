@@ -19,7 +19,10 @@ RUN apk add --no-cache curl
 # installs the release it came from rather than whatever is on main.
 COPY install.sh docker-compose.yml /opt/abs-butler-installer/
 COPY installer/entrypoint.sh /usr/local/bin/abs-butler-installer
-RUN chmod +x /usr/local/bin/abs-butler-installer
+# A Windows checkout stores these scripts with carriage returns. Executing the
+# entrypoint directly would then fail with "No such file or directory".
+RUN sed -i 's/\r$//' /opt/abs-butler-installer/install.sh /usr/local/bin/abs-butler-installer \
+  && chmod +x /usr/local/bin/abs-butler-installer
 
 ENV ABS_BUTLER_IN_CONTAINER=1
 WORKDIR /install
